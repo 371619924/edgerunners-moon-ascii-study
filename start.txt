@@ -1,1 +1,1 @@
-& "$env:USERPROFILE\anaconda3\python.exe" .\render_reel.py --live-preview --output moon-live.mp4
+& "$env:USERPROFILE\anaconda3\python.exe" .\render_reel.py --live-preview --output moon-with-music.mp4

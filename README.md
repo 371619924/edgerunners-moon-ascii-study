@@ -1,7 +1,5 @@
 # Edgerunners — The Moon
 
-这是对 [@sungurcasina 的 Reel](https://www.instagram.com/reel/DhQiZyUgp0N/) 的竖屏复现，供个人学习。素材与上半屏的渲染器来自 Enis Sunguroğlu（@sungurcasina）公开的 [Edgerunners — The Moon 项目](https://github.com/aladfar/sungurcasina-ascii/blob/main/EDGERUNNERS-THE-MOON/edgerunners_moon.py)。原作者的许可条款见 `LICENSE.txt`。
-
 上半屏使用公开的参考图和渲染器。地球转动、David 的消散、Lucy 的转头和最后的淡出都来自该渲染器。下半屏由 `render_reel.py` 从公开源码生成，并按动画进度改变滚动位置和高亮行。Reel 中显示的源码版本和滚动轨迹与公开版有差别，因此上下屏合成是视觉复现。导出的 MP4 为静音。
 
 ## 运行

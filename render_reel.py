@@ -218,13 +218,17 @@ def ffmpeg_path():
         raise RuntimeError("Install imageio-ffmpeg or pass --windows-encoder PATH.") from error
 
 
-def add_music(ffmpeg, video, music, output, duration):
+def add_music(ffmpeg, video, music, output, duration, audio_codec):
     # Copy the encoded video and trim only the audio stream at the film's end.
+    if audio_codec == "mp3":
+        audio_options = ["-c:a", "libmp3lame", "-b:a", "256k", "-ar", "48000", "-ac", "2"]
+    else:
+        audio_options = ["-c:a", "aac", "-b:a", "192k"]
     subprocess.run([
         ffmpeg, "-nostdin", "-loglevel", "error", "-i", str(video),
         "-protocol_whitelist", "file", "-i", str(music),
         "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
-        "-af", f"atrim=duration={duration:.9f}", "-c:a", "aac", "-b:a", "192k",
+        "-af", f"atrim=duration={duration:.9f}", *audio_options,
         "-movflags", "+faststart", str(output),
     ], check=True)
 
@@ -245,7 +249,6 @@ class ReelEncoder:
         pen.line((0, TOP_HEIGHT, WIDTH, TOP_HEIGHT), fill=(55, 55, 57))
         pen.text((47, TOP_HEIGHT + 9), "edgerunners_moon.py", font=font(14), fill=(143, 144, 146))
         self.heading_font = font(16)
-        self.credit_font = font(15)
         if windows_encoder:
             command = [windows_encoder, str(WIDTH), str(HEIGHT), str(config.fps), str(output)]
         else:
@@ -262,7 +265,6 @@ class ReelEncoder:
         frame.paste(scene.resize((WIDTH, TOP_HEIGHT), Image.Resampling.LANCZOS))
         pen = ImageDraw.Draw(frame)
         pen.text((48, 35), "EDGERUNNERS · THE MOON", font=self.heading_font, fill=(203, 206, 205))
-        pen.text((WIDTH - 46, 35), "@sungurcasina", font=self.credit_font, fill=(175, 177, 178), anchor="ra")
         self.panel.paste(frame, self.frame_index / self.config.fps, self.config.duration)
         if self.preview_dir and self.frame_index in self.preview_frames:
             frame.save(self.preview_dir / f"frame-{self.frame_index:04d}.png")
@@ -294,7 +296,11 @@ def main():
     parser.add_argument("--windows-encoder", help="path to the optional native Windows encoder")
     parser.add_argument("--preview-dir", type=Path, help="save four diagnostic PNG stills")
     parser.add_argument("--live-preview", action="store_true", help="show frames in a local browser during export")
-    parser.add_argument("--music", type=Path, help="add an existing local audio file to the exported MP4")
+    soundtrack = parser.add_mutually_exclusive_group()
+    soundtrack.add_argument("--music", type=Path, help="use a local audio file instead of bgm.local.wav")
+    soundtrack.add_argument("--no-music", action="store_true", help="export without a soundtrack")
+    parser.add_argument("--audio-codec", choices=("mp3", "aac"), default="mp3",
+                        help="MP3 for VS Code preview or AAC for other players (default: MP3)")
     args = parser.parse_args()
     if not 0 < args.duration < float("inf") or args.fps < 1 or args.duration * args.fps < 0.51:
         parser.error("duration and frame rate must produce at least one frame")
@@ -302,6 +308,9 @@ def main():
         parser.error("--output must end in .mp4")
     if not args.reference.is_file():
         parser.error(f"reference image not found: {args.reference}")
+    local_music = ROOT / "bgm.local.wav"
+    if args.music is None and not args.no_music and local_music.is_file():
+        args.music = local_music
     if args.music is not None:
         args.music = args.music.resolve()
         if not args.music.is_file():
@@ -318,6 +327,8 @@ def main():
             parser.error(f"temporary output already exists: {path}")
     config = moon.MoonConfig(fps=args.fps, duration=args.duration)
     music_ffmpeg = ffmpeg_path() if args.music else None
+    if args.music is not None:
+        print(f"Using music: {args.music.name}", flush=True)
 
     upstream_subprocess = moon.subprocess
     encoder = None
@@ -334,7 +345,7 @@ def main():
             moon.render_edgerunners_moon(temporary, args.reference, config)
             if music_temporary is not None:
                 add_music(music_ffmpeg, temporary, args.music, music_temporary,
-                          round(config.duration * config.fps) / config.fps)
+                          round(config.duration * config.fps) / config.fps, args.audio_codec)
                 music_temporary.replace(args.output)
             else:
                 temporary.replace(args.output)
