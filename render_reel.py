@@ -2,8 +2,10 @@
 
 import argparse
 from contextlib import nullcontext
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
+from math import ceil
 from pathlib import Path
 import re
 import shutil
@@ -18,8 +20,6 @@ from PIL import Image, ImageDraw, ImageFont
 import edgerunners_moon as moon
 
 
-WIDTH, HEIGHT = 720, 1280
-TOP_HEIGHT = 768
 ROW_HEIGHT = 21
 PANE_BG = (13, 13, 14)
 ROOT = Path(__file__).resolve().parent
@@ -70,6 +70,31 @@ PREVIEW_PAGE = """<!doctype html>
 </script>
 </html>
 """.encode("utf-8")
+
+
+@dataclass(frozen=True)
+class ReelLayout:
+    width: int
+    height: int
+    scene_height: int
+    columns: int
+
+    def moon_config(self, fps, duration):
+        base = moon.MoonConfig()
+        # Keep the original framing while sampling the source with more, smaller cells.
+        base_grid_width = base.cols * (base.width // base.cols)
+        cell_width = max(round(base.width / self.columns), ceil(self.width / self.columns))
+        scene_width = round(self.columns * cell_width * base.width / base_grid_width)
+        scene_height = round(scene_width * base.height / base.width)
+        return moon.MoonConfig(width=scene_width, height=scene_height,
+                               cols=self.columns, fps=fps, duration=duration)
+
+
+LAYOUTS = {
+    "standard": ReelLayout(720, 1280, 768, 148),
+    "high": ReelLayout(1080, 1920, 1152, 224),
+    "2k": ReelLayout(1440, 2560, 1536, 296),
+}
 
 
 class LivePreview:
@@ -158,7 +183,7 @@ def locate(lines, pattern):
 
 
 class CodePanel:
-    def __init__(self, script):
+    def __init__(self, script, layout):
         lines = script.read_text(encoding="utf-8").splitlines()
         sections = ["target_h = max", "d_vis = 1.0", "frac = (idx_f - i0)",
                     "masks = mask_atlas", "zoom = 1.0", "end_fade = 1.0"]
@@ -166,7 +191,11 @@ class CodePanel:
         self.font = font(14)
         self.char_width = self.font.getlength("m")
         self.lines = lines
-        self.image = Image.new("RGB", (WIDTH, len(lines) * ROW_HEIGHT), PANE_BG)
+        self.width = layout.width
+        self.y = layout.scene_height + 26
+        self.height = layout.height - self.y
+        self.focus_row = round((self.height // ROW_HEIGHT) / 3)
+        self.image = Image.new("RGB", (self.width, len(lines) * ROW_HEIGHT + self.height), PANE_BG)
         pen = ImageDraw.Draw(self.image)
         for index, line in enumerate(lines):
             self.draw_row(pen, line, index, index * ROW_HEIGHT, active=False)
@@ -176,7 +205,7 @@ class CodePanel:
         pen.text((40, y + 2), f"{lead} {index + 1:3d}", font=self.font,
                  fill=(192, 209, 229) if active else (91, 92, 97))
         x = 99
-        column_limit = int((WIDTH - x - 12) / self.char_width)
+        column_limit = int((self.width - x - 12) / self.char_width)
         visible = line if len(line) <= column_limit else line[:column_limit - 1] + "…"
         pen.text((x, y + 2), visible, font=self.font, fill=(214, 218, 219) if active else (159, 162, 164))
         for match in TOKEN.finditer(visible):
@@ -197,14 +226,13 @@ class CodePanel:
                                            [pair[0] for pair in transitions], [pair[1] for pair in transitions]):
             position += (right - left) * moon._smoothstep((elapsed - start) / (end - start))
         selected = min(len(self.lines) - 1, round(position))
-        top = int(max(0, position - 8) * ROW_HEIGHT)
-        y = TOP_HEIGHT + 26
-        view = self.image.crop((0, top, WIDTH, top + HEIGHT - y))
+        top = int(max(0, position - self.focus_row) * ROW_HEIGHT)
+        view = self.image.crop((0, top, self.width, top + self.height))
         highlight_y = selected * ROW_HEIGHT - top
         panel_pen = ImageDraw.Draw(view)
-        panel_pen.rectangle((0, highlight_y, WIDTH, highlight_y + ROW_HEIGHT - 1), fill=(45, 68, 90))
+        panel_pen.rectangle((0, highlight_y, self.width, highlight_y + ROW_HEIGHT - 1), fill=(45, 68, 90))
         self.draw_row(panel_pen, self.lines[selected], selected, highlight_y, active=True)
-        frame.paste(view, (0, y))
+        frame.paste(view, (0, self.y))
 
 
 def ffmpeg_path():
@@ -236,24 +264,29 @@ def add_music(ffmpeg, video, music, output, duration, audio_codec):
 class ReelEncoder:
     """Accept the upstream renderer's RGB frames and write the vertical composite."""
 
-    def __init__(self, output, config, windows_encoder, preview_dir, live_preview):
+    def __init__(self, output, config, layout, frame_scale, windows_encoder, preview_dir, live_preview):
         self.config = config
-        self.panel = CodePanel(ROOT / "edgerunners_moon.py")
+        self.scene_size = (layout.width, layout.scene_height)
+        self.panel = CodePanel(ROOT / "edgerunners_moon.py", layout)
         self.frame_index = 0
         self.total = round(config.duration * config.fps)
         self.preview_dir = preview_dir
         self.live_preview = live_preview
         self.preview_frames = {round(self.total * fraction) for fraction in (0, 0.32, 0.55, 0.88)}
-        self.background = Image.new("RGB", (WIDTH, HEIGHT), PANE_BG)
+        frame_size = (layout.width, layout.height)
+        self.background = Image.new("RGB", frame_size, PANE_BG)
+        self.scaled_size = tuple(max(1, round(size * frame_scale)) for size in frame_size)
+        self.matte = Image.new("RGB", frame_size) if self.scaled_size != frame_size else None
+        self.matte_offset = tuple((size - scaled) // 2 for size, scaled in zip(frame_size, self.scaled_size))
         pen = ImageDraw.Draw(self.background)
-        pen.line((0, TOP_HEIGHT, WIDTH, TOP_HEIGHT), fill=(55, 55, 57))
-        pen.text((47, TOP_HEIGHT + 9), "edgerunners_moon.py", font=font(14), fill=(143, 144, 146))
+        pen.line((0, layout.scene_height, layout.width, layout.scene_height), fill=(55, 55, 57))
+        pen.text((47, layout.scene_height + 9), "edgerunners_moon.py", font=font(14), fill=(143, 144, 146))
         self.heading_font = font(16)
         if windows_encoder:
-            command = [windows_encoder, str(WIDTH), str(HEIGHT), str(config.fps), str(output)]
+            command = [windows_encoder, str(layout.width), str(layout.height), str(config.fps), str(output)]
         else:
             command = [ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
-                       "-pix_fmt", "rgb24", "-s", f"{WIDTH}x{HEIGHT}", "-r", str(config.fps),
+                       "-pix_fmt", "rgb24", "-s", f"{layout.width}x{layout.height}", "-r", str(config.fps),
                        "-i", "-", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
                        "-movflags", "+faststart", str(output)]
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE)
@@ -262,10 +295,14 @@ class ReelEncoder:
     def write(self, raw):
         frame = self.background.copy()
         scene = Image.frombytes("RGB", (self.config.width, self.config.height), raw)
-        frame.paste(scene.resize((WIDTH, TOP_HEIGHT), Image.Resampling.LANCZOS))
+        frame.paste(scene.resize(self.scene_size, Image.Resampling.LANCZOS))
         pen = ImageDraw.Draw(frame)
         pen.text((48, 35), "EDGERUNNERS · THE MOON", font=self.heading_font, fill=(203, 206, 205))
         self.panel.paste(frame, self.frame_index / self.config.fps, self.config.duration)
+        if self.matte is not None:
+            scaled = frame.resize(self.scaled_size, Image.Resampling.LANCZOS)
+            frame = self.matte.copy()
+            frame.paste(scaled, self.matte_offset)
         if self.preview_dir and self.frame_index in self.preview_frames:
             frame.save(self.preview_dir / f"frame-{self.frame_index:04d}.png")
         if self.live_preview is not None:
@@ -293,6 +330,10 @@ def main():
     parser.add_argument("--reference", type=Path, default=ROOT / "edgerunners_moon_ref.jpg")
     parser.add_argument("--duration", type=float, default=15.0)
     parser.add_argument("--fps", type=int, default=60)
+    parser.add_argument("--detail", choices=LAYOUTS, default="standard",
+                        help="standard: 720x1280, high: 1080x1920, 2k: 1440x2560")
+    parser.add_argument("--frame-scale", type=float, default=1.0,
+                        help="scale the entire composition down inside the output frame, from 0 to 1")
     parser.add_argument("--windows-encoder", help="path to the optional native Windows encoder")
     parser.add_argument("--preview-dir", type=Path, help="save four diagnostic PNG stills")
     parser.add_argument("--live-preview", action="store_true", help="show frames in a local browser during export")
@@ -304,6 +345,8 @@ def main():
     args = parser.parse_args()
     if not 0 < args.duration < float("inf") or args.fps < 1 or args.duration * args.fps < 0.51:
         parser.error("duration and frame rate must produce at least one frame")
+    if not 0 < args.frame_scale <= 1:
+        parser.error("--frame-scale must be greater than 0 and at most 1")
     if args.output.suffix.lower() != ".mp4":
         parser.error("--output must end in .mp4")
     if not args.reference.is_file():
@@ -325,7 +368,8 @@ def main():
     for path in (temporary, music_temporary):
         if path is not None and path.exists():
             parser.error(f"temporary output already exists: {path}")
-    config = moon.MoonConfig(fps=args.fps, duration=args.duration)
+    layout = LAYOUTS[args.detail]
+    config = layout.moon_config(args.fps, args.duration)
     music_ffmpeg = ffmpeg_path() if args.music else None
     if args.music is not None:
         print(f"Using music: {args.music.name}", flush=True)
@@ -338,7 +382,8 @@ def main():
             # Route the upstream module's video pipe through the vertical compositor.
             def open_composite(_command, *, stdin):
                 nonlocal encoder
-                encoder = ReelEncoder(temporary, config, args.windows_encoder, args.preview_dir, preview)
+                encoder = ReelEncoder(temporary, config, layout, args.frame_scale,
+                                      args.windows_encoder, args.preview_dir, preview)
                 return encoder
 
             moon.subprocess = SimpleNamespace(Popen=open_composite, PIPE=subprocess.PIPE)
