@@ -1,8 +1,8 @@
 # Edgerunners — The Moon
 
-The top panel uses the reference image and renderer published by Enis Sunguroğlu (@sungurcasina). The renderer handles Earth's rotation, David's disintegration, Lucy's head turn, and the final fade-out. The bottom panel uses `render_reel.py` to display the published Python source, with scrolling and line highlights timed to the animation.
+The renderer handles Earth's rotation, David's disintegration, Lucy's head turn, and the final fade-out. The bottom panel uses `render_reel.py` to display the published Python source, with scrolling and line highlights timed to the animation.
 
-The Reel shows a different revision of the source code and a different scrolling sequence. This project recreates the split-screen presentation using the published material. The exported MP4 is silent. See `LICENSE.txt` for the original terms. [Upstream project](https://github.com/aladfar/sungurcasina-ascii/blob/main/EDGERUNNERS-THE-MOON/edgerunners_moon.py)
+The Reel shows a different revision of the source code and a different scrolling sequence. This project recreates the split-screen presentation using the published material. The exported MP4 is silent. See `LICENSE.txt` for the original terms.
 
 ## Run the project
 
