@@ -1,11 +1,17 @@
 """Render a vertical study of @sungurcasina's Edgerunners — The Moon Reel."""
 
 import argparse
+from contextlib import nullcontext
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 import re
 import shutil
 import subprocess
+from threading import Lock, Thread
+from time import monotonic
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -18,6 +24,124 @@ ROW_HEIGHT = 21
 PANE_BG = (13, 13, 14)
 ROOT = Path(__file__).resolve().parent
 TOKEN = re.compile(r"#[^\n]*|\b(?:def|return|for|in|if|else|with|as|True|None)\b|\b\d+(?:\.\d+)?\b")
+
+PREVIEW_PAGE = """<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edgerunners — 实时预览</title>
+<style>
+  html { color-scheme: dark; background: #101113; color: #dedfe2; }
+  body { margin: 0; font: 14px system-ui, sans-serif; }
+  main { height: 100dvh; box-sizing: border-box; padding: 12px; display: grid;
+         grid-template-rows: minmax(0, 1fr) auto; justify-items: center; gap: 8px; }
+  img { width: 100%; height: 100%; min-height: 0; object-fit: contain; }
+  p { margin: 0; }
+</style>
+<main>
+  <img id="frame" alt="月面 ASCII 动画预览" hidden>
+  <p id="progress" role="status">等待渲染…</p>
+</main>
+<script>
+  const frame = document.querySelector('#frame');
+  const progress = document.querySelector('#progress');
+  let current = '0';
+  let imageUrl;
+
+  async function refresh() {
+    try {
+      const response = await fetch('/frame?' + current, { cache: 'no-store' });
+      if (response.status === 200) {
+        const nextImage = URL.createObjectURL(await response.blob());
+        if (imageUrl) URL.revokeObjectURL(imageUrl);
+        imageUrl = nextImage;
+        frame.src = imageUrl;
+        frame.hidden = false;
+        current = response.headers.get('X-Frame');
+        progress.textContent = `已渲染 ${current} / ${response.headers.get('X-Total-Frames')} 帧`;
+        if (current === response.headers.get('X-Total-Frames')) return;
+      }
+      setTimeout(refresh, 80);
+    } catch (error) {
+      progress.textContent = '预览已关闭，导出结果见终端。';
+    }
+  }
+  refresh();
+</script>
+</html>
+""".encode("utf-8")
+
+
+class LivePreview:
+    """Serve the latest rendered frame to a browser on this machine."""
+
+    def __init__(self, total):
+        self.total = total
+        self.latest = (0, b"")
+        self.lock = Lock()
+        self.next_update = 0.0
+        preview = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                request = urlsplit(self.path)
+                if request.path == "/":
+                    self.respond(200, "text/html; charset=utf-8", PREVIEW_PAGE)
+                    return
+                if request.path != "/frame":
+                    self.respond(404, "text/plain", b"")
+                    return
+                with preview.lock:
+                    number, jpeg = preview.latest
+                if not jpeg or request.query == str(number):
+                    self.respond(204, "image/jpeg", b"")
+                    return
+                self.respond(200, "image/jpeg", jpeg, number)
+
+            def respond(self, status, content_type, body, number=None):
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "no-store")
+                if status != 204:
+                    self.send_header("Content-Length", str(len(body)))
+                if number is not None:
+                    self.send_header("X-Frame", str(number))
+                    self.send_header("X-Total-Frames", str(preview.total))
+                try:
+                    self.end_headers()
+                    if body:
+                        self.wfile.write(body)
+                except (ConnectionError, TimeoutError):
+                    pass  # The viewer can close its tab while a frame is in flight.
+
+            def log_message(self, _format, *_args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/"
+
+    def __enter__(self):
+        self.thread.start()
+        print(f"Live preview: {self.url}", flush=True)
+        return self
+
+    def __exit__(self, *_error):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+
+    def publish(self, frame, number):
+        now = monotonic()
+        if now < self.next_update and number < self.total:
+            return
+        self.next_update = now + 1 / 12
+        preview_image = frame.resize((540, 960), Image.Resampling.BILINEAR)
+        with BytesIO() as buffer:
+            preview_image.save(buffer, format="JPEG", quality=82)
+            jpeg = buffer.getvalue()
+        with self.lock:
+            self.latest = (number, jpeg)
 
 
 def font(size):
@@ -94,15 +218,27 @@ def ffmpeg_path():
         raise RuntimeError("Install imageio-ffmpeg or pass --windows-encoder PATH.") from error
 
 
+def add_music(ffmpeg, video, music, output, duration):
+    # Copy the encoded video and trim only the audio stream at the film's end.
+    subprocess.run([
+        ffmpeg, "-nostdin", "-loglevel", "error", "-i", str(video),
+        "-protocol_whitelist", "file", "-i", str(music),
+        "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+        "-af", f"atrim=duration={duration:.9f}", "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart", str(output),
+    ], check=True)
+
+
 class ReelEncoder:
     """Accept the upstream renderer's RGB frames and write the vertical composite."""
 
-    def __init__(self, output, config, windows_encoder, preview_dir):
+    def __init__(self, output, config, windows_encoder, preview_dir, live_preview):
         self.config = config
         self.panel = CodePanel(ROOT / "edgerunners_moon.py")
         self.frame_index = 0
         self.total = round(config.duration * config.fps)
         self.preview_dir = preview_dir
+        self.live_preview = live_preview
         self.preview_frames = {round(self.total * fraction) for fraction in (0, 0.32, 0.55, 0.88)}
         self.background = Image.new("RGB", (WIDTH, HEIGHT), PANE_BG)
         pen = ImageDraw.Draw(self.background)
@@ -130,6 +266,8 @@ class ReelEncoder:
         self.panel.paste(frame, self.frame_index / self.config.fps, self.config.duration)
         if self.preview_dir and self.frame_index in self.preview_frames:
             frame.save(self.preview_dir / f"frame-{self.frame_index:04d}.png")
+        if self.live_preview is not None:
+            self.live_preview.publish(frame, self.frame_index + 1)
         self.process.stdin.write(frame.tobytes())
         if self.frame_index % (2 * self.config.fps) == 0:
             print(f"Rendered {self.frame_index + 1}/{self.total} frames", flush=True)
@@ -155,6 +293,8 @@ def main():
     parser.add_argument("--fps", type=int, default=60)
     parser.add_argument("--windows-encoder", help="path to the optional native Windows encoder")
     parser.add_argument("--preview-dir", type=Path, help="save four diagnostic PNG stills")
+    parser.add_argument("--live-preview", action="store_true", help="show frames in a local browser during export")
+    parser.add_argument("--music", type=Path, help="add an existing local audio file to the exported MP4")
     args = parser.parse_args()
     if not 0 < args.duration < float("inf") or args.fps < 1 or args.duration * args.fps < 0.51:
         parser.error("duration and frame rate must produce at least one frame")
@@ -162,26 +302,49 @@ def main():
         parser.error("--output must end in .mp4")
     if not args.reference.is_file():
         parser.error(f"reference image not found: {args.reference}")
+    if args.music is not None:
+        args.music = args.music.resolve()
+        if not args.music.is_file():
+            parser.error(f"local audio file not found: {args.music}")
+        if args.music == args.output.resolve():
+            parser.error("the audio source and video output must have different paths")
     if args.preview_dir:
         args.preview_dir.mkdir(parents=True, exist_ok=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.output.with_name(args.output.stem + ".partial.mp4")
-    if temporary.exists():
-        parser.error(f"temporary output already exists: {temporary}")
+    music_temporary = args.output.with_name(args.output.stem + ".audio.partial.mp4") if args.music else None
+    for path in (temporary, music_temporary):
+        if path is not None and path.exists():
+            parser.error(f"temporary output already exists: {path}")
     config = moon.MoonConfig(fps=args.fps, duration=args.duration)
-
-    # Route the upstream module's one video pipe through the vertical compositor.
-    def open_composite(_command, *, stdin):
-        return ReelEncoder(temporary, config, args.windows_encoder, args.preview_dir)
+    music_ffmpeg = ffmpeg_path() if args.music else None
 
     upstream_subprocess = moon.subprocess
-    moon.subprocess = SimpleNamespace(Popen=open_composite, PIPE=subprocess.PIPE)
+    encoder = None
+    preview_context = LivePreview(round(config.duration * config.fps)) if args.live_preview else nullcontext()
     try:
-        moon.render_edgerunners_moon(temporary, args.reference, config)
-        temporary.replace(args.output)
+        with preview_context as preview:
+            # Route the upstream module's video pipe through the vertical compositor.
+            def open_composite(_command, *, stdin):
+                nonlocal encoder
+                encoder = ReelEncoder(temporary, config, args.windows_encoder, args.preview_dir, preview)
+                return encoder
+
+            moon.subprocess = SimpleNamespace(Popen=open_composite, PIPE=subprocess.PIPE)
+            moon.render_edgerunners_moon(temporary, args.reference, config)
+            if music_temporary is not None:
+                add_music(music_ffmpeg, temporary, args.music, music_temporary,
+                          round(config.duration * config.fps) / config.fps)
+                music_temporary.replace(args.output)
+            else:
+                temporary.replace(args.output)
     finally:
         moon.subprocess = upstream_subprocess
+        if encoder is not None and encoder.process.poll() is None:
+            encoder.kill()
         temporary.unlink(missing_ok=True)
+        if music_temporary is not None:
+            music_temporary.unlink(missing_ok=True)
     print(f"Saved {args.output}")
 
 
