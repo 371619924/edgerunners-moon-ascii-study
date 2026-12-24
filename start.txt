@@ -1,1 +1,4 @@
+60hz:
 & "$env:USERPROFILE\anaconda3\python.exe" .\render_reel.py --live-preview --output moon-with-music.mp4
+120hz:
+& "$env:USERPROFILE\anaconda3\python.exe" .\render_reel.py --fps 120 --output moon-120fps.mp4
