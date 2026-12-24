@@ -1,21 +1,23 @@
 # Edgerunners — The Moon
 
-上半屏使用公开的参考图和渲染器。地球转动、David 的消散、Lucy 的转头和最后的淡出都来自该渲染器。下半屏由 `render_reel.py` 从公开源码生成，并按动画进度改变滚动位置和高亮行。Reel 中显示的源码版本和滚动轨迹与公开版有差别，因此上下屏合成是视觉复现。导出的 MP4 为静音。
+The top panel uses the reference image and renderer published by Enis Sunguroğlu (@sungurcasina). The renderer handles Earth's rotation, David's disintegration, Lucy's head turn, and the final fade-out. The bottom panel uses `render_reel.py` to display the published Python source, with scrolling and line highlights timed to the animation.
 
-## 运行
+The Reel shows a different revision of the source code and a different scrolling sequence. This project recreates the split-screen presentation using the published material. The exported MP4 is silent. See `LICENSE.txt` for the original terms. [Upstream project](https://github.com/aladfar/sungurcasina-ascii/blob/main/EDGERUNNERS-THE-MOON/edgerunners_moon.py)
 
-使用 Python 3.10 或更高版本，在解压后的目录运行以下命令。
+## Run the project
+
+Use Python 3.10 or later. Run these commands from the project directory.
 
 ```sh
 python -m pip install -r requirements.txt
 python render_reel.py --output edgerunners-the-moon.mp4
 ```
 
-默认导出 720 × 1280、60 FPS、15 秒。系统 FFmpeg 与 `imageio-ffmpeg` 均可用。如果只需要渲染上半屏，可运行上游的 `edgerunners_moon.py`。
+The default export is 15 seconds at 720 × 1280 and 60 FPS. The script can use a system FFmpeg installation or the executable provided by `imageio-ffmpeg`. To render the top panel on its own, run the upstream `edgerunners_moon.py` script.
 
-## Windows 原生编码
+## Native Windows encoding
 
-样片用 Windows Media Foundation 编码。使用 MSYS2 UCRT64 的 MinGW-w64 工具链可以构建随附的编码器。
+The included sample was encoded with Windows Media Foundation. Build the included encoder with the MSYS2 UCRT64 MinGW-w64 toolchain.
 
 ```sh
 g++ -std=c++17 -O2 -municode -static-libgcc -static-libstdc++ windows_encoder.cpp -o windows_encoder.exe -lmfreadwrite -lmfplat -lmfuuid -lole32
