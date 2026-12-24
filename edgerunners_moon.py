@@ -15,6 +15,25 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 DETAILED_CHARS = " .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$"
 EDGE_CHARS = ("|", "-", "/", "\\")
 
+# David's silhouette in the 1200 × 675 moon reference, from his hair down to his hands.
+DAVID_OUTLINE = (
+    (509, 360), (511, 370), (516, 372), (515, 380), (518, 385), (511, 389),
+    (510, 404), (514, 410), (528, 421), (524, 428), (531, 429), (536, 433),
+    (541, 446), (546, 462), (546, 474), (553, 475), (557, 486), (560, 503),
+    (566, 509), (568, 521), (565, 527), (567, 540), (566, 551), (568, 560),
+    (582, 564), (590, 568), (587, 571), (569, 569), (563, 570), (559, 568),
+    (542, 568), (534, 570), (516, 570), (500, 569), (480, 570), (464, 568),
+    (448, 567), (433, 568), (429, 570), (418, 571), (411, 570), (405, 573),
+    (398, 572), (400, 569), (397, 570), (397, 567), (402, 563), (419, 559),
+    (422, 554), (423, 548), (422, 542), (418, 540), (418, 533), (421, 525),
+    (422, 518), (420, 513), (421, 506), (429, 498), (431, 491), (428, 487),
+    (429, 480), (432, 473), (436, 469), (438, 467), (437, 461), (439, 450),
+    (445, 438), (452, 430), (456, 428), (453, 423), (455, 420), (473, 412),
+    (475, 410), (473, 405), (473, 395), (470, 389), (469, 383), (470, 379),
+    (473, 377), (473, 373), (478, 372), (488, 365), (501, 359),
+)
+DAVID_HEAD_BOTTOM = 410 / 675
+
 
 @dataclass(frozen=True)
 class MoonConfig:
@@ -98,14 +117,26 @@ def _prepare_moon_source(
     cols: int,
     rows: int,
     cell_aspect: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]:
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int,
+]:
     with Image.open(ref_path) as im:
         src = im.convert("RGB")
         sw, sh = src.size
-        cropped = src.crop((int(sw * 0.11), 0, int(sw * 0.89), sh))
+        crop_box = (int(sw * 0.11), 0, int(sw * 0.89), sh)
+        cropped = src.crop(crop_box)
         cw, ch = cropped.size
         target_h = max(1, int(round(cols * (ch / cw) / cell_aspect)))
         arr = np.asarray(cropped.resize((cols, target_h), Image.Resampling.LANCZOS), dtype=np.float32)
+
+        # Resample David as RGBA so Earth colors cannot enter the character's edge pixels.
+        silhouette = Image.new("L", src.size)
+        points = [(round(x * sw / 1200), round(y * sh / 675)) for x, y in DAVID_OUTLINE]
+        ImageDraw.Draw(silhouette).polygon(points, fill=255)
+        david = cropped.copy()
+        david.putalpha(silhouette.crop(crop_box))
+        david_cells = np.asarray(david.resize((cols, target_h), Image.Resampling.LANCZOS), dtype=np.float32)
 
     grid_rgb = np.zeros((rows, cols, 3), dtype=np.float32)
     y_off = max(0, (rows - target_h) // 2 + 3)
@@ -117,10 +148,11 @@ def _prepare_moon_source(
     y_rel = (yy - y_off) / max(1, target_h)
     x_rel = xx / max(1, cols)
 
-    is_head = (x_rel >= 0.325) & (x_rel <= 0.415) & (y_rel >= 0.490) & (y_rel <= 0.585) & (grid_lum > 10.0)
-    is_torso = (x_rel >= 0.265) & (x_rel <= 0.468) & (y_rel >= 0.585) & (y_rel <= 0.795) & (grid_lum > 12.0)
-    is_base = (x_rel >= 0.255) & (x_rel <= 0.475) & (y_rel >= 0.795) & (y_rel <= 0.855)
-    david_mask = (is_head | is_torso | is_base).astype(np.float32)
+    david_rgb = np.zeros_like(grid_rgb)
+    david_rgb[y_off:y_end] = david_cells[: y_end - y_off, :, :3]
+    david_mask = np.zeros_like(grid_lum)
+    coverage = david_cells[: y_end - y_off, :, 3]
+    david_mask[y_off:y_end] = np.where(coverage > 5.0, coverage / 255.0, 0.0)
 
     lucy_head_mask = (
         (((x_rel - 0.585) / 0.036) ** 2 + ((y_rel - 0.562) / 0.044) ** 2 <= 1.0) & (grid_lum > 30.0)
@@ -132,17 +164,21 @@ def _prepare_moon_source(
 
     earth_tex_rgb = grid_rgb.copy()
     earth_tex_lum = grid_lum.copy()
-    c_dl = max(0, int(round(0.255 * cols)))
     c_mid = int(round(0.495 * cols))
     c_lr = min(cols - 1, int(round(0.655 * cols)))
     for r in range(rows):
         yr = (r - y_off) / max(1, target_h)
         if 0.48 <= yr <= 0.71:
-            for c in range(c_dl, c_mid + 1):
-                if david_mask[r, c] > 0.5:
-                    t = (c - c_dl) / max(1, c_mid - c_dl)
-                    earth_tex_rgb[r, c] = grid_rgb[r, c_dl] * (1.0 - t) + grid_rgb[r, c_mid] * t
-                    earth_tex_lum[r, c] = grid_lum[r, c_dl] * (1.0 - t) + grid_lum[r, c_mid] * t
+            # Fill only the occluded Earth cells from the visible texture on either side.
+            occluded = np.flatnonzero(david_mask[r] > 0.0)
+            if occluded.size:
+                left = max(0, occluded[0] - 1)
+                right = min(cols - 1, occluded[-1] + 1)
+                blend = (occluded - left) / max(1, right - left)
+                earth_tex_rgb[r, occluded] = (
+                    grid_rgb[r, left] * (1.0 - blend[:, None]) + grid_rgb[r, right] * blend[:, None]
+                )
+                earth_tex_lum[r, occluded] = grid_lum[r, left] * (1.0 - blend) + grid_lum[r, right] * blend
             for c in range(c_mid, c_lr + 1):
                 if lucy_fg_mask[r, c] > 0.5:
                     t = (c - c_mid) / max(1, c_lr - c_mid)
@@ -155,7 +191,7 @@ def _prepare_moon_source(
                         earth_tex_rgb[r, c] = 0.0
                         earth_tex_lum[r, c] = 0.0
         elif 0.71 < yr < 0.790:
-            d_row = david_mask[r] > 0.5
+            d_row = david_mask[r] > 0.0
             earth_tex_rgb[r, d_row] = 0.0
             earth_tex_lum[r, d_row] = 0.0
 
@@ -171,7 +207,7 @@ def _prepare_moon_source(
                 floor_lum[r, c] = grid_lum[r, x_fl] * (1.0 - t) + grid_lum[r, x_fr] * t
 
     return (
-        grid_rgb, grid_lum, david_mask, lucy_head_mask, lucy_fg_mask,
+        grid_rgb, grid_lum, david_rgb, david_mask, lucy_head_mask, lucy_fg_mask,
         earth_tex_rgb, earth_tex_lum, floor_rgb, floor_lum,
         moon_floor_mask.astype(np.float32), int(y_off), int(target_h),
     )
@@ -191,15 +227,16 @@ def render_edgerunners_moon(output_video: Path, ref_path: Path, cfg: MoonConfig)
     mask_atlas = _build_glyph_mask_atlas(all_chars, font_bold, cell_w, cell_h)
 
     (
-        base_rgb, base_lum, david_mask, lucy_head_mask, lucy_fg_mask,
+        base_rgb, base_lum, david_rgb, david_mask, lucy_head_mask, lucy_fg_mask,
         earth_tex_rgb, earth_tex_lum, floor_rgb, floor_lum,
         moon_floor_mask, y_off_e, target_h_e,
     ) = _prepare_moon_source(ref_path, cfg.cols, rows, cell_h / float(cell_w))
 
     lucy_head_coords = np.where(lucy_head_mask > 0.5)
     lucy_body_only = (lucy_fg_mask > 0.5) & (lucy_head_mask < 0.5)
+    david_lum = 0.299 * david_rgb[..., 0] + 0.587 * david_rgb[..., 1] + 0.114 * david_rgb[..., 2]
     yy_d, _ = np.mgrid[0:rows, 0:cfg.cols].astype(np.float32)
-    david_head_only = (david_mask > 0.5) & (((yy_d - y_off_e) / max(1, target_h_e)) <= 0.585)
+    david_head_only = ((yy_d - y_off_e) / max(1, target_h_e)) <= DAVID_HEAD_BOTTOM
 
     earth_chords: list[tuple[int, int, int]] = []
     for r in range(rows):
@@ -277,8 +314,8 @@ def render_edgerunners_moon(output_video: Path, ref_path: Path, cfg: MoonConfig)
 
             if d_vis_head > 0.01:
                 dm = np.where(david_head_only, david_mask * d_vis_head, david_mask * d_vis)
-                grid_lum = grid_lum * (1.0 - dm) + base_lum * dm
-                grid_rgb = grid_rgb * (1.0 - dm[..., None]) + base_rgb * dm[..., None]
+                grid_lum = grid_lum * (1.0 - dm) + david_lum * dm
+                grid_rgb = grid_rgb * (1.0 - dm[..., None]) + david_rgb * dm[..., None]
 
             grid_lum[lucy_body_only] = base_lum[lucy_body_only]
             grid_rgb[lucy_body_only] = base_rgb[lucy_body_only]
